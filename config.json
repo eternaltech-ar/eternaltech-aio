@@ -192,8 +192,10 @@
   },
 
   "descargas": {
-    "_info": "Si una herramienta no está en el pendrive, se baja de estas direcciones (zip). Vacío = no descargar.",
-    "cinebench_zip": "",
-    "librehardwaremonitor_zip": ""
+    "_info": "Si una herramienta de medición no está en el pendrive, se baja sola: Cinebench 2026 (sitio de Maxon), LibreHardwareMonitor (última versión de GitHub) y CrystalDiskInfo (winget). false = no descargar nada.",
+    "automatico": true,
+    "cinebench_zip": "https://mx-app-blob-prod.maxon.net/mx-package-production/website/windows/maxon/cinebench/Cinebench2026_win_x86_64.zip",
+    "librehardwaremonitor_zip": "",
+    "_librehardwaremonitor_zip": "Vacío = la última versión de GitHub (compilación .NET 4.x). Poner una URL para fijar una versión."
   }
 }

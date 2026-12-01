@@ -147,7 +147,7 @@ function Ruta-CrystalDiskInfo {
     if ($c) { return $c.FullName }
     foreach ($p in "$env:ProgramFiles\CrystalDiskInfo\DiskInfo64.exe", "${env:ProgramFiles(x86)}\CrystalDiskInfo\DiskInfo64.exe") { if (Test-Path $p) { return $p } }
     # Si no está en el pendrive ni instalado, se instala con winget
-    if ((Hay-Internet) -and (Asegurar-Winget)) {
+    if ((Descargas-Activas) -and (Hay-Internet) -and (Asegurar-Winget)) {
         Info 'Instalando CrystalDiskInfo...'
         & winget install --id CrystalDewWorld.CrystalDiskInfo -e --silent --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1 | Out-Null
         foreach ($p in "$env:ProgramFiles\CrystalDiskInfo\DiskInfo64.exe", "${env:ProgramFiles(x86)}\CrystalDiskInfo\DiskInfo64.exe") { if (Test-Path $p) { return $p } }
@@ -1039,8 +1039,8 @@ $Script:LHM = $null
 function Iniciar-Sensores {
     if ($Script:LHM) { return $true }
     $dll = Get-ChildItem (Join-Path $Base 'herramientas\lhm') -Filter 'LibreHardwareMonitorLib.dll' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $dll -and $Cfg.descargas.librehardwaremonitor_zip) {
-        Descargar-Zip $Cfg.descargas.librehardwaremonitor_zip (Join-Path $Base 'herramientas\lhm')
+    if (-not $dll -and (Descargas-Activas)) {
+        Descargar-Zip (Url-LHM) (Join-Path $Base 'herramientas\lhm')
         $dll = Get-ChildItem (Join-Path $Base 'herramientas\lhm') -Filter 'LibreHardwareMonitorLib.dll' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
     }
     if (-not $dll) { Aviso 'Sin LibreHardwareMonitor en herramientas\lhm: no habrá temperatura de CPU (la de GPU NVIDIA se lee con nvidia-smi).'; return $false }
@@ -1081,16 +1081,43 @@ function Leer-Sensores {
     return $s
 }
 
-function Descargar-Zip($url, $destino) {
+function Descargas-Activas { return ($Cfg.descargas.automatico -ne $false) }
+
+function Descargar-Zip($url, $destino, $aviso = '') {
+    # WebClient + ZipFile: mucho más rápidos que Invoke-WebRequest / Expand-Archive con archivos grandes (Cinebench pesa 2,5 GB).
     if (-not $url -or -not (Hay-Internet)) { return }
+    $nombre = [IO.Path]::GetFileName(([uri]$url).AbsolutePath)
+    $zip = Join-Path $env:TEMP ('et_' + $nombre)
     try {
-        Info "Descargando $url ..."
-        $zip = Join-Path $env:TEMP ('et_' + [IO.Path]::GetFileName($url))
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-        New-Item -ItemType Directory -Force -Path $destino | Out-Null
-        Expand-Archive -Path $zip -DestinationPath $destino -Force
-    } catch { Aviso "No se pudo descargar: $($_.Exception.Message)" }
+        Info "Descargando $nombre $aviso..."
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $wc = New-Object System.Net.WebClient
+        $wc.Headers.Add('User-Agent', 'EternalTech-AIO')
+        $wc.DownloadFile($url, $zip)
+        $sub = Join-Path $destino ([IO.Path]::GetFileNameWithoutExtension($nombre))
+        Remove-Item $sub -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force -Path $sub | Out-Null
+        Info 'Descomprimiendo...'
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $sub)
+        Get-ChildItem $sub -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+        Ok "$nombre listo."
+    } catch { Aviso "No se pudo descargar $($nombre): $($_.Exception.Message)" }
+    finally { Remove-Item $zip -Force -ErrorAction SilentlyContinue }
+}
+
+function Url-LHM {
+    # Con una URL fija en config.json se usa esa; si no, la última versión publicada en GitHub (compilación .NET 4.x,
+    # la única que carga Windows PowerShell 5.1).
+    if ($Cfg.descargas.librehardwaremonitor_zip) { return $Cfg.descargas.librehardwaremonitor_zip }
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $r = Invoke-RestMethod -Uri 'https://api.github.com/repos/LibreHardwareMonitor/LibreHardwareMonitor/releases/latest' -Headers @{ 'User-Agent' = 'EternalTech-AIO' } -UseBasicParsing
+        $a = @($r.assets | Where-Object { $_.name -match 'net4[0-9.]*\.zip$' }) | Select-Object -First 1
+        if ($a) { Info "LibreHardwareMonitor $($r.tag_name): $($a.name)"; return $a.browser_download_url }
+        Aviso "La última versión de LibreHardwareMonitor ($($r.tag_name)) no trae compilación .NET 4.x: cargar una URL en config.json -> descargas."
+    } catch { Aviso "No se pudo consultar GitHub: $($_.Exception.Message)" }
+    return $null
 }
 
 function Ruta-Cinebench {
@@ -1098,8 +1125,10 @@ function Ruta-Cinebench {
     if (Test-Path $exe) { return $exe }
     $alt = Get-ChildItem (Join-Path $Base 'herramientas') -Filter 'Cinebench.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($alt) { return $alt.FullName }
-    if ($Cfg.descargas.cinebench_zip) {
-        Descargar-Zip $Cfg.descargas.cinebench_zip (Join-Path $Base 'herramientas\cinebench')
+    if ((Descargas-Activas) -and $Cfg.descargas.cinebench_zip) {
+        $libre = (Get-PSDrive -Name $env:SystemDrive.TrimEnd(':') -ErrorAction SilentlyContinue).Free
+        if ($libre -and $libre -lt 8GB) { Aviso "Cinebench necesita unos 7 GB libres para bajarlo y descomprimirlo (hay $([math]::Round($libre / 1GB, 1)) GB)."; return $null }
+        Descargar-Zip $Cfg.descargas.cinebench_zip (Join-Path $Base 'herramientas\cinebench') '(2,5 GB, puede tardar)' 
         $alt = Get-ChildItem (Join-Path $Base 'herramientas') -Filter 'Cinebench.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($alt) { return $alt.FullName }
     }

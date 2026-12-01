@@ -50,6 +50,10 @@ QUÉ HACE CADA PASO
 
 QUÉ PONER EN EL PENDRIVE (carpeta herramientas)
 -----------------------------------------------
+Es opcional: si falta alguna herramienta de medición y hay internet, se baja sola (Cinebench 2026
+desde maxon.net, 2,5 GB; LibreHardwareMonitor, la última versión de GitHub; CrystalDiskInfo con
+winget). Llevarlas en el pendrive ahorra la descarga. Se apaga con "automatico": false en
+config.json -> descargas.
   cinebench\      Cinebench 2026 de maxon.net (descomprimido; tiene que estar Cinebench.exe).
   crystaldiskinfo\ CrystalDiskInfo portable (crystalmark.info): la carpeta con DiskInfo64.exe. Si no
                   está, se instala con winget.

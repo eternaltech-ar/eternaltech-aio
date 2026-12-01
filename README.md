@@ -29,7 +29,7 @@ Detalle completo en `LEEME.txt`. Configuración en `config.json`.
 
 ## Herramientas que no están en el repositorio
 
-Por licencia, se agregan aparte en `herramientas\` (o se descargan si hay URL en `config.json`):
+Por licencia no van en el repositorio. Si faltan y hay internet, se descargan solas (Cinebench desde maxon.net, LibreHardwareMonitor desde la última versión de GitHub, CrystalDiskInfo con winget). También se pueden llevar en `herramientas\`:
 
 - `cinebench\` — Cinebench 2026 (maxon.net)
 - `lhm\` — LibreHardwareMonitor (versión net472)
