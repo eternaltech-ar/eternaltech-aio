@@ -23,11 +23,28 @@ Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
 Expand-Archive -Path $tmp -DestinationPath $dir -Force
 $src = Get-ChildItem $dir -Directory | Select-Object -First 1
 New-Item -ItemType Directory -Force -Path $base | Out-Null
-# config.json local (si lo editaste en esta PC) se respeta
+# config.json local (si lo editaste en esta PC) se respeta: solo se le agregan las opciones nuevas
+function Mezclar($local, $nuevo) {
+    foreach ($p in $nuevo.PSObject.Properties) {
+        $l = $local.PSObject.Properties[$p.Name]
+        if (-not $l) { $local | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value }
+        elseif ($l.Value -is [pscustomobject] -and $p.Value -is [pscustomobject]) { Mezclar $l.Value $p.Value }
+    }
+}
 $conf = Join-Path $base 'config.json'
-$guardar = if (Test-Path $conf) { Get-Content -Raw $conf } else { $null }
+$guardar = if (Test-Path $conf) { Get-Content -Raw -Encoding UTF8 $conf } else { $null }
 Copy-Item -Path (Join-Path $src.FullName '*') -Destination $base -Recurse -Force
-if ($guardar) { Set-Content -Path $conf -Value $guardar -Encoding UTF8 }
+if ($guardar) {
+    try {
+        $local = $guardar | ConvertFrom-Json
+        Mezclar $local (Get-Content -Raw -Encoding UTF8 $conf | ConvertFrom-Json)
+        $local | ConvertTo-Json -Depth 20 | Set-Content -Path $conf -Encoding UTF8
+        Write-Host 'config.json: se conservaron tus cambios y se agregaron las opciones nuevas.' -ForegroundColor Green
+    } catch {
+        Set-Content -Path $conf -Value $guardar -Encoding UTF8
+        Write-Host "config.json: no se pudo agregar las opciones nuevas ($($_.Exception.Message)); queda el tuyo." -ForegroundColor Yellow
+    }
+}
 Remove-Item $tmp, $dir -Recurse -Force -ErrorAction SilentlyContinue
 
 Set-Location $base

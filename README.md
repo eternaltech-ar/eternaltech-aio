@@ -19,7 +19,7 @@ También funciona desde un pendrive: copiar el repositorio y ejecutar `iniciar.c
 1. Diagnóstico: componentes, RAM sin XMP/EXPO, monitor en el video integrado, Hz, drivers faltantes, discos con CrystalDiskInfo, activación, TPM.
 2. Drivers: `.inf` del pendrive, instaladores de chipset/video y Windows Update.
 3. Programas: Office (Microsoft 365 Apps), HWiNFO, MSI Afterburner + RivaTuner (solo con placa dedicada y no notebook) y los que se elijan (winget).
-4. Optimización de Windows.
+4. Optimización de Windows: ajustes de APBOptimizer / WinUtil elegibles en `config.json`. Energía distinta en escritorio y notebook (en notebooks la suspensión y la hibernación quedan funcionando y se verifican).
 5. Cinebench 2026 CPU y GPU con valores de fábrica, con registro de temperaturas.
 6. Informe HTML para el cliente.
 7. Undervolt: prueba los perfiles guardados en MSI Afterburner y deja el elegido al inicio.

@@ -264,6 +264,10 @@ function Diagnostico {
     if ($hw.secure_boot -eq $false) { Hallazgo 'info' 'Secure Boot desactivado.' }
     if ($hw.tpm -eq $false) { Hallazgo 'aviso' 'TPM no disponible o no listo (necesario para Windows 11): activar fTPM/PTT en el BIOS.' }
 
+    # Suspensión: en notebooks tiene que funcionar sí o sí
+    $sus = Verificar-Suspension (Es-Notebook)
+    Hallazgo $sus.nivel $sus.texto
+
     foreach ($x in $h) {
         switch ($x.nivel) { 'error' { Falla $x.texto } 'aviso' { Aviso $x.texto } 'ok' { Ok $x.texto } default { Info $x.texto } }
     }
@@ -471,64 +475,561 @@ function Menu-Programas($todos, $inst) {
 }
 
 # ================================================================== 4. OPTIMIZACIÓN DE WINDOWS
+# Ajustes tomados de APBOptimizer / WinUtil (Chris Titus) más los propios. Cada uno se prende o apaga en
+# config.json -> optimizacion.ajustes. Los de energía se separan en escritorio y notebook: en las notebooks
+# la suspensión y la hibernación tienen que funcionar siempre.
+
 function Reg-Set($ruta, $nombre, $valor, $tipo = 'DWord') {
     if (-not (Test-Path $ruta)) { New-Item -Path $ruta -Force | Out-Null }
     New-ItemProperty -Path $ruta -Name $nombre -Value $valor -PropertyType $tipo -Force | Out-Null
+}
+function Reg-Del($ruta, $nombre) { Remove-ItemProperty -Path $ruta -Name $nombre -ErrorAction SilentlyContinue }
+function Reg-Or($ruta, $nombre, $bits) {
+    # Para DisabledComponents de IPv6: combina los bits de varios ajustes en lugar de pisarlos
+    $act = 0; try { $act = [int](Get-ItemPropertyValue -Path $ruta -Name $nombre -ErrorAction Stop) } catch {}
+    Reg-Set $ruta $nombre ($act -bor $bits)
+}
+
+function Servicio-Modo($nombre, $modo) {
+    # $modo: Disabled o Manual. Si Set-Service no puede (servicios protegidos), se cambia en el registro.
+    $s = Get-Service -Name $nombre -ErrorAction SilentlyContinue
+    if (-not $s) { return }
+    if ($modo -eq 'Disabled' -and $s.Status -ne 'Stopped') { Stop-Service -Name $nombre -Force -ErrorAction SilentlyContinue }
+    try { Set-Service -Name $nombre -StartupType $modo -ErrorAction Stop }
+    catch { Reg-Set "HKLM:\SYSTEM\CurrentControlSet\Services\$nombre" 'Start' $(if ($modo -eq 'Disabled') { 4 } else { 3 }) }
+}
+
+function Tarea-Off($ruta, $nombre) {
+    Get-ScheduledTask -TaskPath $ruta -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like $nombre } |
+        ForEach-Object { Disable-ScheduledTask -TaskPath $_.TaskPath -TaskName $_.TaskName -ErrorAction SilentlyContinue | Out-Null }
+}
+
+function Quitar-Appx($nombres) {
+    $n = 0
+    $prov = @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue)
+    foreach ($x in @($nombres)) {
+        foreach ($pk in @(Get-AppxPackage -AllUsers -Name $x -ErrorAction SilentlyContinue)) {
+            try { Remove-AppxPackage -Package $pk.PackageFullName -AllUsers -ErrorAction Stop; $n++ } catch {}
+        }
+        $prov | Where-Object { $_.DisplayName -like $x } |
+            ForEach-Object { try { Remove-AppxProvisionedPackage -Online -PackageName $_.PackageName -ErrorAction Stop | Out-Null } catch {} }
+    }
+    return $n
+}
+
+function Pcfg {
+    $sal = & powercfg.exe @args 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "powercfg $($args -join ' '): $(($sal | Out-String).Trim())" }
+    return $sal
+}
+
+# ------------------------------------------------------------------ suspensión: qué estados soporta el equipo
+function Estados-Suspension {
+    # GetPwrCapabilities no depende del idioma de Windows (powercfg /a sí).
+    if (-not ('EternalTech.Pwr' -as [type])) {
+        Add-Type -Namespace EternalTech -Name Pwr -MemberDefinition '[DllImport("powrprof.dll")] public static extern bool GetPwrCapabilities([Out] byte[] c);'
+    }
+    $b = New-Object byte[] 128
+    if (-not [EternalTech.Pwr]::GetPwrCapabilities($b)) { return $null }
+    # Desplazamientos de SYSTEM_POWER_CAPABILITIES: 2 tapa, 5 S3, 6 S4 (hibernación), 8 archivo de hibernación, 20 AoAc (Modern Standby)
+    return [ordered]@{ tapa = [bool]$b[2]; s3 = [bool]$b[5]; s4 = [bool]$b[6]; hiberfil = [bool]$b[8]; s0 = [bool]$b[20] }
+}
+
+function Verificar-Suspension($notebook) {
+    $c = $null
+    try { $c = Estados-Suspension } catch {}
+    if (-not $c) { return [ordered]@{ nivel = 'info'; texto = 'No se pudo consultar qué modos de suspensión soporta el equipo.' } }
+    $modo = if ($c.s0) { 'Modern Standby (S0)' } elseif ($c.s3) { 'S3' } else { $null }
+    if (-not $modo) {
+        $causa = if (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'Microsoft Basic' }) {
+            ' Falta el driver de video (con el adaptador básico de Microsoft Windows no deja suspender).'
+        } else { ' Revisar drivers de chipset y video, y que la suspensión no esté desactivada en el BIOS.' }
+        return [ordered]@{ nivel = $(if ($notebook) { 'error' } else { 'aviso' }); texto = "La suspensión no está disponible en este equipo.$causa" }
+    }
+    if ($notebook -and -not $c.hiberfil) {
+        return [ordered]@{ nivel = 'aviso'; texto = "Suspensión disponible ($modo), pero la hibernación está desactivada: con la batería agotada se apaga sin guardar." }
+    }
+    $hib = if ($c.hiberfil) { 'con hibernación' } else { 'sin hibernación' }
+    return [ordered]@{ nivel = 'ok'; texto = "Suspensión disponible ($modo, $hib)." }
+}
+
+# ------------------------------------------------------------------ energía
+function Plan-MaximoRendimiento {
+    $lista = (& powercfg.exe /list) -join "`n"
+    $m = [regex]::Match($lista, '([0-9a-fA-F-]{36})\s+\((M.{1,2}ximo rendimiento|Ultimate Performance)\)')
+    if ($m.Success) { return $m.Groups[1].Value }
+    $sal = (& powercfg.exe /duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61 2>&1) -join ' '
+    $m = [regex]::Match($sal, '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
+    if ($LASTEXITCODE -ne 0 -or -not $m.Success) { return $null }
+    return $m.Value
+}
+
+function Energia-Escritorio($e, $hecho) {
+    switch ("$($e.plan)") {
+        'maximo_rendimiento' {
+            $g = Plan-MaximoRendimiento
+            if ($g) { Pcfg /setactive $g | Out-Null; & $hecho 'Plan de energía: Máximo rendimiento.' }
+            else { try { Pcfg /setactive SCHEME_MIN | Out-Null; & $hecho 'Plan de energía: Alto rendimiento (Máximo rendimiento no está disponible).' } catch { Aviso 'Este equipo solo tiene el plan Equilibrado (Modern Standby).' } }
+        }
+        'alto_rendimiento' {
+            try { Pcfg /setactive SCHEME_MIN | Out-Null; & $hecho 'Plan de energía: Alto rendimiento.' } catch { Aviso 'Este equipo solo tiene el plan Equilibrado (Modern Standby).' }
+        }
+    }
+    if ($e.suspension_nunca) {
+        Pcfg /change standby-timeout-ac 0 | Out-Null; Pcfg /change hibernate-timeout-ac 0 | Out-Null
+        Pcfg /change monitor-timeout-ac ([int]$e.apagar_pantalla_min) | Out-Null
+        & $hecho "Suspensión automática desactivada (la pantalla se apaga a los $([int]$e.apagar_pantalla_min) min)."
+    }
+    if ($e.hibernacion_off) {
+        try { Pcfg /hibernate off | Out-Null; & $hecho 'Hibernación desactivada (libera espacio en el disco).' } catch { Aviso "No se pudo desactivar la hibernación: $($_.Exception.Message)" }
+    }
+    if ($e.ahorro_usb_pcie_off) {
+        Pcfg /setacvalueindex SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0 | Out-Null
+        Pcfg /setacvalueindex SCHEME_CURRENT SUB_PCIEXPRESS ASPM 0 | Out-Null
+        Pcfg /setactive SCHEME_CURRENT | Out-Null
+        & $hecho 'Ahorro de energía de USB y PCIe desactivado (evita cortes de mouse, joystick y audio USB).'
+    }
+    if ($e.power_throttling_off) {
+        Reg-Set 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling' 'PowerThrottlingOff' 1
+        $Estado.reinicio_pendiente = $true
+        & $hecho 'Power Throttling desactivado.'
+    }
+}
+
+function Energia-Notebook($n, $hecho) {
+    # Equilibrado: es el único plan que garantiza suspensión y batería correctas (y en Modern Standby el único que hay).
+    try { Pcfg /setactive SCHEME_BALANCED | Out-Null } catch { Aviso "No se pudo activar el plan Equilibrado: $($_.Exception.Message)" }
+    # Por si una versión anterior del AIO (u otro optimizador) la desactivó: Modern Standby pasa a hibernación con ella.
+    $hib = $true
+    try { Pcfg /hibernate on | Out-Null } catch { $hib = $false; Aviso "No se pudo activar la hibernación: $($_.Exception.Message)" }
+    Pcfg /change standby-timeout-ac ([int]$n.suspender_enchufada_min) | Out-Null
+    Pcfg /change standby-timeout-dc ([int]$n.suspender_bateria_min) | Out-Null
+    Pcfg /change monitor-timeout-ac ([int]$n.pantalla_enchufada_min) | Out-Null
+    Pcfg /change monitor-timeout-dc ([int]$n.pantalla_bateria_min) | Out-Null
+    Pcfg /change hibernate-timeout-ac 0 | Out-Null
+    if ($hib) { Pcfg /change hibernate-timeout-dc ([int]$n.hibernar_bateria_min) | Out-Null }
+    # Cerrar la tapa y el botón de suspender = suspender (1), enchufada y con batería
+    foreach ($s in 'LIDACTION', 'SBUTTONACTION') {
+        try { Pcfg /setacvalueindex SCHEME_CURRENT SUB_BUTTONS $s 1 | Out-Null; Pcfg /setdcvalueindex SCHEME_CURRENT SUB_BUTTONS $s 1 | Out-Null } catch {}
+    }
+    # Batería crítica: hibernar (2) para no perder lo abierto
+    if ($hib) { try { Pcfg /setdcvalueindex SCHEME_CURRENT SUB_BATTERY BATACTIONCRIT 2 | Out-Null } catch {} }
+    # Que no se despierte sola en la mochila
+    if ($n.despertadores_bateria_off) { try { Pcfg /setdcvalueindex SCHEME_CURRENT SUB_SLEEP RTCWAKE 0 | Out-Null } catch {} }
+    if ($n.red_en_espera_off) {
+        try { Pcfg /setdcvalueindex SCHEME_CURRENT SUB_NONE CONNECTIVITYINSTANDBY 0 | Out-Null } catch {}
+    }
+    Pcfg /setactive SCHEME_CURRENT | Out-Null
+    $hibTxt = if ($hib) { ", hiberna después de $([int]$n.hibernar_bateria_min) min suspendida con batería" } else { '' }
+    & $hecho ("Energía de notebook: plan Equilibrado, suspende a los $([int]$n.suspender_enchufada_min) min enchufada y $([int]$n.suspender_bateria_min) min con batería, " +
+              "al cerrar la tapa suspende$hibTxt.")
+    if ($n.forzar_s3) {
+        $c = $null; try { $c = Estados-Suspension } catch {}
+        if ($c -and $c.s0) {
+            Reg-Set 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' 'PlatformAoAcOverride' 0
+            $Estado.reinicio_pendiente = $true
+            & $hecho 'Suspensión S3 forzada en lugar de Modern Standby (comprobar después del reinicio que suspenda bien).'
+        }
+    }
+}
+
+# ------------------------------------------------------------------ tabla de ajustes
+$Script:Ajustes = [ordered]@{}
+function Ajuste {
+    param([string]$Clave, [string]$Texto, [scriptblock]$Accion, [string]$Solo, [switch]$Reinicio)
+    $Script:Ajustes[$Clave] = @{ t = $Texto; f = $Accion; solo = $Solo; r = [bool]$Reinicio }
+}
+function Resultado($t) { $Script:AjusteTexto = $t }
+
+$cdm = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
+$adv = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+$tcp6 = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters'
+
+# --- propios del AIO
+Ajuste 'modo_juego' 'Modo juego activado.' {
+    Reg-Set 'HKCU:\Software\Microsoft\GameBar' 'AutoGameModeEnabled' 1
+    Reg-Set 'HKCU:\Software\Microsoft\GameBar' 'AllowAutoGameMode' 1
+}
+Ajuste 'gpu_hags' 'Programación de GPU acelerada por hardware activada.' -Reinicio {
+    if (-not (Fabricante-Gpu $Estado.hardware)) { $Script:AjusteOmitido = 'no hay placa de video dedicada'; return }
+    Reg-Set 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' 'HwSchMode' 2
+}
+Ajuste 'publicidad_off' 'Publicidad, sugerencias e instalación automática de apps promocionadas desactivadas.' {
+    foreach ($v in 'SilentInstalledAppsEnabled', 'SystemPaneSuggestionsEnabled', 'SoftLandingEnabled', 'SubscribedContent-338388Enabled',
+                   'SubscribedContent-338389Enabled', 'SubscribedContent-353694Enabled', 'SubscribedContent-353696Enabled', 'PreInstalledAppsEnabled', 'OemPreInstalledAppsEnabled') {
+        Reg-Set $cdm $v 0
+    }
+    Reg-Set 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent' 'DisableWindowsConsumerFeatures' 1
+    Reg-Set $adv 'Start_IrisRecommendations' 0
+}
+
+# --- esenciales de APB
+Ajuste 'historial_actividad_off' 'Historial de actividad desactivado.' {
+    $p = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'
+    Reg-Set $p 'EnableActivityFeed' 1; Reg-Set $p 'PublishUserActivities' 0; Reg-Set $p 'UploadUserActivities' 0
+}
+Ajuste 'telemetria_off' 'Telemetría de Windows desactivada.' {
+    Reg-Set 'HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo' 'Enabled' 0
+    Reg-Set 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Privacy' 'TailoredExperiencesWithDiagnosticDataEnabled' 0
+    Reg-Set 'HKCU:\Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy' 'HasAccepted' 0
+    Reg-Set 'HKCU:\Software\Microsoft\Input\TIPC' 'Enabled' 0
+    Reg-Set 'HKCU:\Software\Microsoft\InputPersonalization' 'RestrictImplicitInkCollection' 1
+    Reg-Set 'HKCU:\Software\Microsoft\InputPersonalization' 'RestrictImplicitTextCollection' 1
+    Reg-Set 'HKCU:\Software\Microsoft\InputPersonalization\TrainedDataStore' 'HarvestContacts' 0
+    Reg-Set 'HKCU:\Software\Microsoft\Personalization\Settings' 'AcceptedPrivacyPolicy' 0
+    Reg-Set 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection' 'AllowTelemetry' 0
+    Reg-Set $adv 'Start_TrackProgs' 0
+    Reg-Set 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' 'PublishUserActivities' 0
+    Reg-Set 'HKCU:\Software\Microsoft\Siuf\Rules' 'NumberOfSIUFInPeriod' 0
+    Reg-Del 'HKCU:\Software\Microsoft\Siuf\Rules' 'PeriodInNanoSeconds'
+    if (Get-Command Set-MpPreference -ErrorAction SilentlyContinue) { Set-MpPreference -SubmitSamplesConsent 2 -ErrorAction SilentlyContinue }
+    Servicio-Modo 'DiagTrack' 'Disabled'
+    if (Get-Service -Name wermgr -ErrorAction SilentlyContinue) { Servicio-Modo 'wermgr' 'Disabled' }
+    [Environment]::SetEnvironmentVariable('POWERSHELL_TELEMETRY_OPTOUT', '1', 'Machine')
+}
+Ajuste 'optimizacion_entrega_off' 'Optimización de entrega desactivada (Windows no usa la conexión para pasar actualizaciones a otras PCs).' {
+    Reg-Set 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization' 'DODownloadMode' 0
+}
+Ajuste 'wpbt_off' 'WPBT desactivado (el firmware no puede instalar programas al arrancar).' {
+    Reg-Set 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' 'DisableWpbtExecution' 1
+}
+Ajuste 'apps_de_fabricante_off' 'No se instalan apps de fabricantes al conectar dispositivos.' {
+    Reg-Set 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Device Metadata' 'PreventDeviceMetadataFromNetwork' 1
+}
+Ajuste 'finalizar_tarea_barra' '"Finalizar tarea" con clic derecho en la barra de tareas.' {
+    Reg-Set "$adv\TaskbarDeveloperSettings" 'TaskbarEndTask' 1
+}
+Ajuste 'explorador_autodeteccion_off' 'El Explorador ya no adivina el tipo de cada carpeta (abre más rápido).' {
+    $sh = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell'
+    Remove-Item "$sh\Bags", "$sh\BagMRU" -Recurse -Force -ErrorAction SilentlyContinue
+    Reg-Set "$sh\Bags\AllFolders\Shell" 'FolderType' 'NotSpecified' 'String'
+}
+Ajuste 'widgets_off' 'Widgets quitados.' {
+    Get-Process *Widget* -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Quitar-Appx 'Microsoft.WidgetsPlatformRuntime', 'MicrosoftWindows.Client.WebExperience' | Out-Null
+    Reg-Set 'HKLM:\SOFTWARE\Policies\Microsoft\Dsh' 'AllowNewsAndInterests' 0
+}
+Ajuste 'busqueda_store_off' 'Sin apps recomendadas de la Store al buscar en Inicio.' {
+    $db = "$env:LOCALAPPDATA\Packages\Microsoft.WindowsStore_8wekyb3d8bbwe\LocalState\store.db"
+    if (-not (Test-Path $db)) { $Script:AjusteOmitido = 'la Store todavía no creó su base'; return }
+    & icacls.exe $db /deny '*S-1-1-0:F' | Out-Null
+}
+Ajuste 'servicios_manual' 'Servicios MapsBroker y StorSvc en manual; servicios agrupados según la RAM.' {
+    Servicio-Modo 'MapsBroker' 'Manual'; Servicio-Modo 'StorSvc' 'Manual'
+    $kb = [long]((Get-CimInstance Win32_PhysicalMemory | Measure-Object Capacity -Sum).Sum / 1KB)
+    Reg-Set 'HKLM:\SYSTEM\CurrentControlSet\Control' 'SvcHostSplitThresholdInKB' $kb
+}
+Ajuste 'servicios_opcionales_off' 'Servicios desactivados: Archivos sin conexión, telemetría y Conexión compartida a Internet.' {
+    foreach ($s in 'CscService', 'DiagTrack', 'SharedAccess') { Servicio-Modo $s 'Disabled' }
+}
+Ajuste 'ubicacion_off' 'Ubicación desactivada.' -Solo 'escritorio' {
+    Servicio-Modo 'lfsvc' 'Disabled'
+    Reg-Set 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location' 'Value' 'Deny' 'String'
+    Reg-Set 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Sensor\Overrides\{BFA794E4-F964-4FDB-90F6-51056BFE4B44}' 'SensorPermissionState' 0
+    Reg-Set 'HKLM:\SYSTEM\Maps' 'AutoUpdateEnabled' 0
+}
+Ajuste 'busqueda_webview2_off' 'La búsqueda de Inicio ya no deja procesos de WebView2 abiertos.' -Reinicio {
+    $k = 'HKLM:\SYSTEM\CurrentControlSet\Control\FeatureManagement\Overrides\8\1694661260'
+    Reg-Set $k 'EnabledState' 1; foreach ($v in 'EnabledStateOptions', 'Variant', 'VariantPayload', 'VariantPayloadKind') { Reg-Set $k $v 0 }
+}
+Ajuste 'edge_segundo_plano_off' 'Edge ya no queda abierto en segundo plano.' {
+    Reg-Set 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'BackgroundModeEnabled' 0
+    Reg-Set 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'StartupBoostEnabled' 0
+}
+Ajuste 'temporales_borrar' 'Archivos temporales borrados.' {
+    Remove-Item "$env:TEMP\*", "$env:SystemRoot\Temp\*" -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- avanzados de APB
+Ajuste 'menu_inicio_clasico' 'Menú Inicio con el diseño anterior.' -Reinicio {
+    Reg-Set 'HKLM:\SYSTEM\ControlSet001\Control\FeatureManagement\Overrides\8\3036241548' 'EnabledState' 1
+}
+Ajuste 'indexado_off' 'Indexado de búsqueda de Windows desactivado.' { Servicio-Modo 'WSearch' 'Disabled' }
+Ajuste 'tareas_telemetria_off' 'Tareas programadas de telemetría desactivadas.' {
+    foreach ($t in @(
+        @('\Microsoft\Windows\Application Experience\', 'Microsoft Compatibility Appraiser'),
+        @('\Microsoft\Windows\Application Experience\', 'Microsoft Compatibility Appraiser Exp'),
+        @('\Microsoft\Windows\Application Experience\', 'ProgramDataUpdater'),
+        @('\Microsoft\Windows\Customer Experience Improvement Program\', 'Consolidator'),
+        @('\Microsoft\Windows\Customer Experience Improvement Program\', 'UsbCeip'),
+        @('\Microsoft\Windows\Customer Experience Improvement Program\', 'KernelCeipTask'),
+        @('\Microsoft\Windows\Windows Media Sharing\', 'UpdateLibrary'),
+        @('\Microsoft\Windows\Flighting\FeatureConfig\', 'UsageDataReporting'),
+        @('\Microsoft\Windows\Sustainability\', 'SustainabilityTelemetry'),
+        @('\Mozilla\', 'Firefox Default Browser Agent*'))) { Tarea-Off $t[0] $t[1] }
+}
+Ajuste 'hvci_off' 'Integridad de memoria (HVCI) desactivada.' -Reinicio {
+    Reg-Set 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Enabled' 0
+}
+Ajuste 'mitigaciones_cpu_off' 'Protecciones Spectre/Meltdown del procesador desactivadas.' -Reinicio {
+    $k = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management'
+    Reg-Set $k 'FeatureSettingsOverride' 3; Reg-Set $k 'FeatureSettingsOverrideMask' 3
+}
+Ajuste 'brave_debloat' 'Brave sin Rewards, Wallet, VPN, Leo ni telemetría.' {
+    $k = 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave'
+    foreach ($v in 'BraveRewardsDisabled', 'BraveWalletDisabled', 'BraveVPNDisabled', 'BraveNewsDisabled', 'BraveTalkDisabled', 'TorDisabled') { Reg-Set $k $v 1 }
+    foreach ($v in 'BraveAIChatEnabled', 'BraveStatsPingEnabled', 'BraveP3AEnabled', 'UrlKeyedAnonymizedDataCollectionEnabled', 'SafeBrowsingExtendedReportingEnabled', 'MetricsReportingEnabled') { Reg-Set $k $v 0 }
+}
+Ajuste 'rdp_aviso_off' 'Sin aviso al abrir archivos RDP sin firmar.' {
+    Reg-Set 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services\Client' 'RedirectionWarningDialogVersion' 1
+    Reg-Set 'HKCU:\SOFTWARE\Microsoft\Terminal Server Client' 'RdpLaunchConsentAccepted' 1
+}
+Ajuste 'edge_debloat' 'Edge sin publicidad, compras, recompensas ni telemetría.' {
+    $k = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
+    Reg-Set 'HKLM:\SOFTWARE\Policies\Microsoft\EdgeUpdate' 'CreateDesktopShortcutDefault' 0
+    Reg-Set "$k\ExtensionInstallBlocklist" '1' 'ofefcgjbeghpigppfmkologfjadafddi' 'String'
+    foreach ($v in 'PersonalizationReportingEnabled', 'ShowRecommendationsEnabled', 'UserFeedbackAllowed', 'AlternateErrorPagesEnabled', 'EdgeCollectionsEnabled',
+                   'EdgeShoppingAssistantEnabled', 'MicrosoftEdgeInsiderPromotionEnabled', 'ShowMicrosoftRewards', 'WebWidgetAllowed', 'DiagnosticData',
+                   'EdgeAssetDeliveryServiceEnabled', 'WalletDonationEnabled', 'DefaultBrowserSettingsCampaignEnabled') { Reg-Set $k $v 0 }
+    Reg-Set $k 'HideFirstRunExperience' 1; Reg-Set $k 'ConfigureDoNotTrack' 1
+}
+Ajuste 'bitlocker_off' 'BitLocker / cifrado de dispositivo desactivado en el disco del sistema.' {
+    $v = Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction SilentlyContinue
+    if (-not $v -or $v.VolumeStatus -eq 'FullyDecrypted') { $Script:AjusteOmitido = 'el disco no está cifrado'; return }
+    Disable-BitLocker -MountPoint $env:SystemDrive -ErrorAction Stop | Out-Null
+    Resultado 'BitLocker / cifrado de dispositivo: descifrando el disco del sistema (sigue en segundo plano).'
+}
+Ajuste 'hora_utc' 'Reloj del BIOS en UTC (para PCs con Linux en doble arranque).' {
+    Reg-Set 'HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation' 'RealTimeIsUniversal' 1 'QWord'
+}
+Ajuste 'quitar_onedrive' 'OneDrive desinstalado.' {
+    $exe = @("$env:SystemRoot\System32\OneDriveSetup.exe", "$env:SystemRoot\SysWOW64\OneDriveSetup.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+    Stop-Process -Name OneDrive -Force -ErrorAction SilentlyContinue
+    if ($exe) { Start-Process -FilePath $exe -ArgumentList '/uninstall' -Wait }
+    elseif (Get-Command winget -ErrorAction SilentlyContinue) { & winget uninstall --id Microsoft.OneDrive -e --silent --accept-source-agreements | Out-Null }
+    else { $Script:AjusteOmitido = 'no se encontró el desinstalador'; return }
+    Remove-Item "$env:LOCALAPPDATA\Microsoft\OneDrive", "$env:ProgramData\Microsoft OneDrive" -Recurse -Force -ErrorAction SilentlyContinue
+    Servicio-Modo 'OneSyncSvc' 'Disabled'
+}
+Ajuste 'explorador_inicio_galeria_off' 'El Explorador abre en "Este equipo", sin Inicio ni Galería.' {
+    Reg-Set 'HKCU:\Software\Classes\CLSID\{f874310e-b6b7-47dc-bc84-b9e6b38f5903}' 'System.IsPinnedToNameSpaceTree' 0
+    Reg-Set 'HKCU:\Software\Classes\CLSID\{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}' 'System.IsPinnedToNameSpaceTree' 0
+    Reg-Set $adv 'LaunchTo' 1
+}
+Ajuste 'efectos_visuales_rendimiento' 'Efectos visuales ajustados para el mejor rendimiento.' {
+    $d = 'HKCU:\Control Panel\Desktop'
+    Reg-Set $d 'DragFullWindows' '0' 'String'; Reg-Set $d 'MenuShowDelay' '200' 'String'
+    Reg-Set "$d\WindowMetrics" 'MinAnimate' '0' 'String'
+    Reg-Set 'HKCU:\Control Panel\Keyboard' 'KeyboardDelay' 0
+    foreach ($v in 'ListviewAlphaSelect', 'ListviewShadow', 'TaskbarAnimations', 'TaskbarMn', 'ShowTaskViewButton') { Reg-Set $adv $v 0 }
+    Reg-Set 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' 'VisualFXSetting' 3
+    Reg-Set 'HKCU:\Software\Microsoft\Windows\DWM' 'EnableAeroPeek' 0
+    Reg-Set 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search' 'SearchboxTaskbarMode' 0
+    Reg-Set $d 'UserPreferencesMask' ([byte[]](144, 18, 3, 128, 16, 0, 0, 0)) 'Binary'
+}
+Ajuste 'almacenamiento_reservado_off' 'Almacenamiento reservado de Windows desactivado.' {
+    & dism.exe /Online /Set-ReservedStorageState /State:Disabled /Quiet | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "DISM devolvió $LASTEXITCODE (suele fallar si hay actualizaciones pendientes)." }
+}
+Ajuste 'sensor_almacenamiento_off' 'Sensor de almacenamiento desactivado.' {
+    Reg-Set 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy' '01' 0
+}
+Ajuste 'windows_ia_off' 'Copilot y Recall desactivados.' -Reinicio {
+    Reg-Set 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot' 'TurnOffWindowsCopilot' 1
+    Reg-Set 'HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot' 'TurnOffWindowsCopilot' 1
+    Reg-Set 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI' 'DisableAIDataAnalysis' 1
+    Reg-Set 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI' 'AllowRecallEnablement' 0
+    Reg-Set 'HKLM:\SOFTWARE\Policies\WindowsNotepad' 'DisableAIFeatures' 1
+    Reg-Set 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'SettingsPageVisibility' 'hide:aicomponents' 'String'
+    Reg-Set $adv 'ShowCopilotButton' 0
+    $n = Quitar-Appx 'Microsoft.Copilot', 'Microsoft.Windows.Ai.Copilot.Provider', 'Microsoft.MicrosoftOfficeHub'
+    if (Get-WindowsOptionalFeature -Online -FeatureName Recall -ErrorAction SilentlyContinue | Where-Object { $_.State -eq 'Enabled' }) {
+        Disable-WindowsOptionalFeature -Online -FeatureName Recall -NoRestart -ErrorAction SilentlyContinue | Out-Null
+    }
+    Resultado "Copilot y Recall desactivados ($n apps de IA quitadas)."
+}
+Ajuste 'bloquear_razer' 'Bloqueada la instalación automática del software de Razer.' {
+    Reg-Set 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching' 'SearchOrderConfig' 0
+    Reg-Set 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Device Installer' 'DisableCoInstallers' 1
+    $r = "$env:SystemRoot\Installer\Razer"
+    if (Test-Path $r) { Remove-Item "$r\*" -Recurse -Force -ErrorAction SilentlyContinue } else { New-Item -Path $r -ItemType Directory -Force | Out-Null }
+    & icacls.exe $r /deny '*S-1-1-0:(W)' | Out-Null
+}
+Ajuste 'bloquear_logitech' 'Bloqueado el asistente de descarga de Logitech.' {
+    Stop-Process -Name 'logi_download_assistant' -Force -ErrorAction SilentlyContinue
+    $pf = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+    $l = "$pf\LogiDownloadAssistant"
+    if (Test-Path $l) { Remove-Item "$l\*" -Recurse -Force -ErrorAction SilentlyContinue } else { New-Item -Path $l -ItemType Directory -Force | Out-Null }
+    & icacls.exe $l /deny '*S-1-1-0:(W)' | Out-Null
+}
+Ajuste 'notificaciones_off' 'Notificaciones y calendario de la barra desactivados.' {
+    Reg-Set 'HKCU:\Software\Policies\Microsoft\Windows\Explorer' 'DisableNotificationCenter' 1
+    Reg-Set 'HKCU:\Software\Microsoft\Windows\CurrentVersion\PushNotifications' 'ToastEnabled' 0
+}
+Ajuste 'menu_contextual_clasico' 'Menú del clic derecho clásico.' -Reinicio {
+    $k = 'HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32'
+    if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null }
+    Set-Item -Path $k -Value ''
+}
+Ajuste 'limpieza_disco' 'Limpieza de componentes de Windows Update hecha.' {
+    & dism.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase /Quiet | Out-Null
+}
+Ajuste 'ipv4_preferido' 'IPv4 preferido sobre IPv6.' -Reinicio { Reg-Or $tcp6 'DisabledComponents' 32 }
+Ajuste 'teredo_off' 'Teredo desactivado.' -Reinicio {
+    Reg-Or $tcp6 'DisabledComponents' 1
+    & netsh.exe interface teredo set state disabled | Out-Null
+}
+Ajuste 'apps_segundo_plano_off' 'Apps de la Store sin ejecución en segundo plano.' {
+    Reg-Set 'HKCU:\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications' 'GlobalUserDisabled' 1
+}
+Ajuste 'quitar_todas_apps_store' 'Apps de la Store quitadas (lista completa de APB).' {
+    $n = Quitar-Appx @('Microsoft.Microsoft3DViewer', 'Microsoft.AppConnector', 'Microsoft.BingFinance', 'Microsoft.BingNews', 'Microsoft.BingSports',
+        'Microsoft.BingTranslator', 'Microsoft.BingWeather', 'Microsoft.BingFoodAndDrink', 'Microsoft.BingHealthAndFitness', 'Microsoft.BingTravel',
+        'Microsoft.MinecraftUWP', 'Microsoft.GamingServices', 'Microsoft.GetHelp', 'Microsoft.Getstarted', 'Microsoft.Messaging',
+        'Microsoft.MicrosoftSolitaireCollection', 'Microsoft.NetworkSpeedTest', 'Microsoft.News', 'Microsoft.Office.Lens', 'Microsoft.Office.Sway',
+        'Microsoft.Office.OneNote', 'Microsoft.OneConnect', 'Microsoft.People', 'Microsoft.Print3D', 'Microsoft.SkypeApp', 'Microsoft.Wallet',
+        'Microsoft.Whiteboard', 'Microsoft.WindowsAlarms', 'microsoft.windowscommunicationsapps', 'Microsoft.WindowsFeedbackHub', 'Microsoft.WindowsMaps',
+        'Microsoft.WindowsSoundRecorder', 'Microsoft.ConnectivityStore', 'Microsoft.ScreenSketch', 'Microsoft.MixedReality.Portal', 'Microsoft.ZuneMusic',
+        'Microsoft.ZuneVideo', 'Microsoft.MicrosoftOfficeHub', '*EclipseManager*', '*ActiproSoftwareLLC*', '*AdobePhotoshopExpress*',
+        '*Duolingo-LearnLanguagesforFree*', '*PandoraMediaInc*', '*CandyCrush*', '*BubbleWitch3Saga*', '*Wunderlist*', '*Flipboard*', '*Twitter*',
+        '*Facebook*', '*Royal Revolt*', '*Sway*', '*Speed Test*', '*Dolby*', '*Viber*', '*ACGMediaPlayer*', '*Netflix*', '*OneCalendar*',
+        '*LinkedInforWindows*', '*HiddenCity*', '*Hulu*', '*HotspotShieldFreeVPN*')
+    Resultado "Apps de la Store quitadas (lista completa de APB): $n."
+}
+
+# --- preferencias (pestaña "Customize Preferences" de APB)
+Ajuste 'bsod_detallado' 'Pantalla azul con el detalle del error.' {
+    Reg-Set 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' 'DisplayParameters' 1
+    Reg-Set 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' 'DisableEmoticon' 1
+}
+Ajuste 'porcentaje_bateria' 'Porcentaje de batería visible en la barra.' -Solo 'notebook' { Reg-Set $adv 'IsBatteryPercentageEnabled' 1 }
+Ajuste 'tema_oscuro' 'Tema oscuro.' {
+    $k = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+    Reg-Set $k 'AppsUseLightTheme' 0; Reg-Set $k 'SystemUsesLightTheme' 0
+}
+Ajuste 'extensiones_visibles' 'Extensiones de archivo visibles.' { Reg-Set $adv 'HideFileExt' 0 }
+Ajuste 'archivos_ocultos_visibles' 'Archivos ocultos visibles.' { Reg-Set $adv 'Hidden' 1 }
+Ajuste 'inicio_sesion_detallado' 'Mensajes detallados al iniciar y apagar.' {
+    Reg-Set 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'VerboseStatus' 1
+}
+Ajuste 'outlook_clasico' 'Outlook clásico (sin pasar al nuevo Outlook).' {
+    Reg-Set 'HKCU:\SOFTWARE\Microsoft\Office\16.0\Outlook\Preferences' 'UseNewOutlook' 0
+    Reg-Set 'HKCU:\Software\Microsoft\Office\16.0\Outlook\Options\General' 'HideNewOutlookToggle' 1
+    Reg-Set 'HKCU:\Software\Policies\Microsoft\Office\16.0\Outlook\Options\General' 'DoNewOutlookAutoMigration' 0
+}
+Ajuste 'barras_desplazamiento_visibles' 'Barras de desplazamiento siempre visibles.' { Reg-Set 'HKCU:\Control Panel\Accessibility' 'DynamicScrollbars' 0 }
+Ajuste 'mpo_off' 'Multiplane Overlay desactivado (parpadeos con algunas placas de video).' -Reinicio {
+    Reg-Set 'HKLM:\SOFTWARE\Microsoft\Windows\Dwm' 'OverlayTestMode' 5
+}
+Ajuste 'aceleracion_mouse_off' 'Aceleración del mouse desactivada.' {
+    $k = 'HKCU:\Control Panel\Mouse'
+    Reg-Set $k 'MouseSpeed' '0' 'String'; Reg-Set $k 'MouseThreshold1' '0' 'String'; Reg-Set $k 'MouseThreshold2' '0' 'String'
+}
+Ajuste 'bloq_num_activado' 'Bloq Num activado al iniciar.' {
+    Reg-Set 'Registry::HKEY_USERS\.DEFAULT\Control Panel\Keyboard' 'InitialKeyboardIndicators' '2' 'String'
+    Reg-Set 'HKCU:\Control Panel\Keyboard' 'InitialKeyboardIndicators' '2' 'String'
+}
+Ajuste 'acoplar_ventanas_off' 'Acoplar ventanas desactivado.' { Reg-Set 'HKCU:\Control Panel\Desktop' 'WindowArrangementActive' '0' 'String' }
+Ajuste 'configuracion_inicio_off' 'Configuración sin la página de Inicio.' {
+    Reg-Set 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'SettingsPageVisibility' 'hide:home' 'String'
+}
+Ajuste 'bing_off' 'Búsqueda de Bing quitada del menú Inicio.' {
+    Reg-Set 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search' 'BingSearchEnabled' 0
+    Reg-Set 'HKCU:\Software\Policies\Microsoft\Windows\Explorer' 'DisableSearchBoxSuggestions' 1
+}
+Ajuste 'desenfoque_login_off' 'Fondo del inicio de sesión sin desenfoque.' {
+    Reg-Set 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' 'DisableAcrylicBackgroundOnLogon' 1
+}
+Ajuste 'pantalla_bloqueo_off' 'Pantalla de bloqueo desactivada (va directo a la contraseña).' {
+    Reg-Set 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization' 'NoLockScreen' 1
+}
+Ajuste 'recomendaciones_inicio_off' 'Sección "Recomendado" del menú Inicio oculta.' {
+    Reg-Set 'HKLM:\SOFTWARE\Microsoft\PolicyManager\current\device\Start' 'HideRecommendedSection' 1
+    Reg-Set 'HKLM:\SOFTWARE\Microsoft\PolicyManager\current\device\Education' 'IsEducationEnvironment' 1
+    Reg-Set 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer' 'HideRecommendedSection' 1
+}
+Ajuste 'teclas_especiales_off' 'Sin el aviso de Teclas especiales al apretar Shift 5 veces.' {
+    Reg-Set 'HKCU:\Control Panel\Accessibility\StickyKeys' 'Flags' '506' 'String'
+}
+Ajuste 'barra_izquierda' 'Íconos de la barra de tareas a la izquierda.' { Reg-Set $adv 'TaskbarAl' 0 }
+Ajuste 'busqueda_barra_off' 'Botón de búsqueda quitado de la barra.' { Reg-Set 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search' 'SearchboxTaskbarMode' 0 }
+Ajuste 'vista_tareas_off' 'Botón Vista de tareas quitado de la barra.' { Reg-Set $adv 'ShowTaskViewButton' 0 }
+Ajuste 'game_dvr_off' 'Grabación en segundo plano de la Xbox Game Bar desactivada.' {
+    Reg-Set 'HKCU:\System\GameConfigStore' 'GameDVR_Enabled' 0
+    Reg-Set 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR' 'AppCaptureEnabled' 0
+}
+Ajuste 'perfil_multimedia_juegos' 'Perfil multimedia para juegos (más CPU para el juego, sin límite de red).' -Solo 'escritorio' {
+    $k = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile'
+    Reg-Set $k 'SystemResponsiveness' 10; Reg-Set $k 'NetworkThrottlingIndex' -1
+}
+Ajuste 'inicio_rapido_off' 'Inicio rápido desactivado (apagar es un apagado completo).' {
+    Reg-Set 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' 'HiberbootEnabled' 0
+}
+Ajuste 'rutas_largas' 'Rutas de más de 260 caracteres habilitadas.' { Reg-Set 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' 'LongPathsEnabled' 1 }
+
+$Script:DnsProveedores = @{
+    Google = '8.8.8.8', '8.8.4.4', '2001:4860:4860::8888', '2001:4860:4860::8844'
+    Cloudflare = '1.1.1.1', '1.0.0.1', '2606:4700:4700::1111', '2606:4700:4700::1001'
+    Cloudflare_Malware = '1.1.1.2', '1.0.0.2', '2606:4700:4700::1112', '2606:4700:4700::1002'
+    Cloudflare_Malware_Adult = '1.1.1.3', '1.0.0.3', '2606:4700:4700::1113', '2606:4700:4700::1003'
+    Open_DNS = '208.67.222.222', '208.67.220.220', '2620:119:35::35', '2620:119:53::53'
+    Quad9 = '9.9.9.9', '149.112.112.112', '2620:fe::fe', '2620:fe::9'
+    AdGuard_Ads_Trackers = '94.140.14.14', '94.140.15.15', '2a10:50c0::ad1:ff', '2a10:50c0::ad2:ff'
+    AdGuard_Ads_Trackers_Malware_Adult = '94.140.14.15', '94.140.15.16', '2a10:50c0::bad1:ff', '2a10:50c0::bad2:ff'
 }
 
 function Optimizar {
     Titulo 'Optimización de Windows'
     $o = $Cfg.optimizacion
+    if (-not $o.energia -or -not $o.ajustes) { Aviso 'config.json es de una versión anterior: volvé a correr el instalador para que agregue las opciones nuevas.' }
+    if (-not $Estado.hardware) { $Estado.hardware = Obtener-Hardware }
+    $nb = Es-Notebook
+    $tipo = if ($nb) { 'notebook' } else { 'escritorio' }
+    Info "Equipo detectado: $tipo."
     $res = New-Object System.Collections.ArrayList
-    function Hecho($t) { Ok $t; [void]$res.Add($t) }
+    $hecho = { param($t) Ok $t; [void]$res.Add($t) }
 
     if ($o.punto_de_restauracion) {
         try {
             Enable-ComputerRestore -Drive "$env:SystemDrive\" -ErrorAction Stop
             Reg-Set 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' 'SystemRestorePointCreationFrequency' 0
             Checkpoint-Computer -Description 'EternalTech AIO - antes de optimizar' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop
-            Hecho 'Punto de restauración creado.'
+            & $hecho 'Punto de restauración creado.'
         } catch { Aviso "No se pudo crear el punto de restauración: $($_.Exception.Message)" }
     }
 
-    if ($o.plan_energia -eq 'alto_rendimiento') {
-        & powercfg /setactive SCHEME_MIN 2>&1 | Out-Null    # SCHEME_MIN = Alto rendimiento
-        Hecho 'Plan de energía: Alto rendimiento.'
+    # Energía
+    try {
+        if ($nb) { Energia-Notebook $o.energia.notebook $hecho } else { Energia-Escritorio $o.energia.escritorio $hecho }
+    } catch { Aviso "Energía: $($_.Exception.Message)" }
+    $s = Verificar-Suspension $nb
+    switch ($s.nivel) { 'error' { Falla $s.texto } 'aviso' { Aviso $s.texto } default { Ok $s.texto } }
+
+    # Ajustes
+    $aj = $o.ajustes
+    foreach ($p in @($aj.PSObject.Properties)) {
+        if ($p.Name -notlike '_*' -and -not $Script:Ajustes.Contains($p.Name)) { Aviso "config.json: el ajuste '$($p.Name)' no existe (¿mal escrito?)." }
     }
-    if ($o.suspension_nunca) {
-        & powercfg /change standby-timeout-ac 0; & powercfg /change hibernate-timeout-ac 0; & powercfg /change monitor-timeout-ac 15
-        Hecho 'Suspensión desactivada (la pantalla se apaga a los 15 min).'
+    foreach ($clave in $Script:Ajustes.Keys) {
+        if ($aj.$clave -ne $true) { continue }
+        $a = $Script:Ajustes[$clave]
+        if ($a.solo -and $a.solo -ne $tipo) { Info "Se omite '$clave': es solo para $($a.solo)."; continue }
+        $Script:AjusteTexto = $null; $Script:AjusteOmitido = $null
+        try {
+            & $a.f | Out-Null
+            if ($Script:AjusteOmitido) { Info "Se omite '$clave': $($Script:AjusteOmitido)."; continue }
+            & $hecho $(if ($Script:AjusteTexto) { $Script:AjusteTexto } else { $a.t })
+            if ($a.r) { $Estado.reinicio_pendiente = $true }
+        } catch { Aviso "No se pudo aplicar '$clave': $($_.Exception.Message)" }
     }
-    if ($o.modo_juego) {
-        Reg-Set 'HKCU:\Software\Microsoft\GameBar' 'AutoGameModeEnabled' 1
-        Reg-Set 'HKCU:\Software\Microsoft\GameBar' 'AllowAutoGameMode' 1
-        Hecho 'Modo juego activado.'
-    }
-    if ($o.gpu_scheduling -and (Fabricante-Gpu $Estado.hardware)) {
-        Reg-Set 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' 'HwSchMode' 2
-        $Estado.reinicio_pendiente = $true
-        Hecho 'Programación de GPU acelerada por hardware activada (aplica al reiniciar).'
-    }
-    if ($o.quitar_publicidad_y_sugerencias) {
-        $cdm = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
-        foreach ($v in 'SilentInstalledAppsEnabled', 'SystemPaneSuggestionsEnabled', 'SoftLandingEnabled', 'SubscribedContent-338388Enabled',
-                       'SubscribedContent-338389Enabled', 'SubscribedContent-353694Enabled', 'SubscribedContent-353696Enabled', 'PreInstalledAppsEnabled', 'OemPreInstalledAppsEnabled') {
-            Reg-Set $cdm $v 0
+
+    # DNS
+    $dns = "$($o.dns)".Trim()
+    if ($dns) {
+        $srv = $Script:DnsProveedores[$dns]
+        if (-not $srv) { Aviso "config.json: DNS '$dns' no existe. Opciones: $(($Script:DnsProveedores.Keys | Sort-Object) -join ', ')." }
+        else {
+            Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' } |
+                ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.ifIndex -ServerAddresses $srv -ErrorAction SilentlyContinue }
+            & $hecho "DNS: $dns ($($srv[0]), $($srv[1]))."
         }
-        Reg-Set 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent' 'DisableWindowsConsumerFeatures' 1
-        Reg-Set 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'Start_IrisRecommendations' 0
-        Hecho 'Publicidad, sugerencias e instalación automática de apps promocionadas desactivadas.'
     }
+
     if ($o.quitar_apps_preinstaladas) {
-        $quitadas = 0
-        foreach ($n in @($o.apps_a_quitar)) {
-            $pk = @(Get-AppxPackage -AllUsers -Name $n -ErrorAction SilentlyContinue)
-            foreach ($x in $pk) { try { Remove-AppxPackage -Package $x.PackageFullName -AllUsers -ErrorAction Stop; $quitadas++ } catch {} }
-            Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq $n } |
-                ForEach-Object { try { Remove-AppxProvisionedPackage -Online -PackageName $_.PackageName -ErrorAction Stop | Out-Null } catch {} }
-        }
-        Hecho "Apps preinstaladas quitadas: $quitadas."
+        $n = Quitar-Appx @($o.apps_a_quitar)
+        & $hecho "Apps preinstaladas quitadas: $n."
     }
+    if ($Estado.reinicio_pendiente) { Aviso 'Algunos cambios se aplican después de reiniciar.' }
     $Estado.optimizacion = @($res)
     Guardar-Estado
 }

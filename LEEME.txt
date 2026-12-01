@@ -23,9 +23,15 @@ QUÉ HACE CADA PASO
    reinstala si ya está). Después, con winget: HWiNFO siempre, y MSI Afterburner + RivaTuner solo si
    hay placa de video dedicada y no es notebook. Detecta lo que ya está instalado. En automático instala los que tienen
    "auto": true en config.json; en el menú los marcás vos (por número o por grupo: g:juegos).
-4. Optimizar: punto de restauración, plan Alto rendimiento, sin suspensión, modo juego,
-   programación de GPU por hardware, sin publicidad ni apps promocionadas, quita apps de fábrica
-   (la lista está en config.json).
+4. Optimizar: punto de restauración, energía según el tipo de equipo y los ajustes de
+   APBOptimizer / WinUtil más los propios (telemetría, publicidad, widgets, Game DVR, modo juego,
+   GPU por hardware, Edge, etc.). Cada ajuste se prende o apaga en config.json -> optimizacion.ajustes;
+   los avanzados vienen apagados.
+   - PC de escritorio: plan Alto rendimiento (o Máximo), sin suspensión automática, sin ahorro de
+     energía en USB/PCIe.
+   - Notebook: plan Equilibrado, suspende sola (con batería y enchufada), al cerrar la tapa suspende,
+     hibernación activa y con batería crítica hiberna. El script comprueba que la suspensión funcione
+     (también en el diagnóstico): si falta el driver de video o de chipset, avisa.
 5. Pruebas: Cinebench 2026 CPU un núcleo, CPU multinúcleo y GPU, con 10 minutos de carga
    en las largas (sirve de prueba de estabilidad). Registra temperatura y consumo cada 2 s y corta
    si la temperatura pasa el límite + 5 °C. Los puntajes quedan como referencia de fábrica.
